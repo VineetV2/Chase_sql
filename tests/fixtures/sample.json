@@ -1,0 +1,32 @@
+[
+  {
+    "question": "How many employees work in the Engineering department?",
+    "db_id": "test",
+    "evidence": "Engineering department refers to departments.name = 'Engineering'",
+    "SQL": "SELECT COUNT(*) FROM employees e JOIN departments d ON e.dept_id = d.dept_id WHERE d.name = 'Engineering'"
+  },
+  {
+    "question": "What is the average salary across all departments?",
+    "db_id": "test",
+    "evidence": "",
+    "SQL": "SELECT AVG(salary) FROM employees"
+  },
+  {
+    "question": "List departments located in NYC",
+    "db_id": "test",
+    "evidence": "NYC refers to location = 'NYC'",
+    "SQL": "SELECT name FROM departments WHERE location = 'NYC'"
+  },
+  {
+    "question": "Which employee has the highest salary?",
+    "db_id": "test",
+    "evidence": "",
+    "SQL": "SELECT name FROM employees ORDER BY salary DESC LIMIT 1"
+  },
+  {
+    "question": "How many departments are there?",
+    "db_id": "test",
+    "evidence": "",
+    "SQL": "SELECT COUNT(*) FROM departments"
+  }
+]

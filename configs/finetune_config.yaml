@@ -1,0 +1,46 @@
+gemma:
+  base_model: google/gemma-2-9b-it
+  dataset_train: data/finetune/train_pairs.jsonl
+  dataset_val: data/finetune/val_pairs.jsonl
+  output_dir: models/selector_lora_gemma
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  target_modules: ["q_proj", "v_proj"]
+  epochs: 10
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 4
+  learning_rate: 0.0002
+  max_seq_length: 2048
+  fp16: true
+  save_steps: 100
+  eval_steps: 100
+
+qwen:
+  base_model: Qwen/Qwen2.5-Coder-7B-Instruct
+  dataset_train: data/finetune/train_pairs.jsonl
+  dataset_val: data/finetune/val_pairs.jsonl
+  output_dir: models/selector_lora_qwen
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  target_modules: ["q_proj", "v_proj"]
+  epochs: 10
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 4
+  learning_rate: 0.0002
+  max_seq_length: 2048
+  fp16: true
+  save_steps: 100
+  eval_steps: 100
+
+flash:
+  source_model: gemini-1.5-flash-001
+  train_dataset_gcs: gs://your-bucket/finetune/train_pairs_vertex.jsonl
+  val_dataset_gcs: gs://your-bucket/finetune/val_pairs_vertex.jsonl
+  vertex_ai_project: your-gcp-project
+  vertex_ai_location: us-central1
+  epochs: 10
+  adapter_size: 16
+  learning_rate_multiplier: 1.0
+  tuned_model_display_name: chase-sql-selector-flash
