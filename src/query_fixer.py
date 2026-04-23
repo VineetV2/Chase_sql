@@ -25,20 +25,15 @@ def fix_candidate(sql: str, question: str, evidence: str, linked_schema: str,
 
     Returns fixed_sql on success, or None if all beta attempts fail.
     """
-    # Check if original SQL is already valid
+    # Check if original SQL executes without error. Empty result is valid —
+    # some questions genuinely have no matching rows.
     result, error = execute_sql(db_path, sql, timeout=10)
-    if error is None and result is not None and len(result) > 0:
+    if error is None and result is not None:
         return sql
 
-    # Needs fixing — try up to beta attempts
+    # Needs fixing — only attempt repair when there is an actual SQL error.
     for attempt in range(beta):
-        if error is not None:
-            feedback = error
-        elif result is not None and len(result) == 0:
-            feedback = "Query returned empty result set. The query may need different conditions or table joins."
-        else:
-            feedback = "Query execution failed with unknown error."
-
+        feedback = error if error is not None else "Query execution failed with unknown error."
         logger.info(f"Fix attempt {attempt + 1}/{beta}: {feedback[:100]}")
 
         fixed = llm.generate(FIX_PROMPT.format(
@@ -49,7 +44,7 @@ def fix_candidate(sql: str, question: str, evidence: str, linked_schema: str,
 
         # Re-execute to check if fix succeeded (Algorithm 4 line 7-8)
         result, error = execute_sql(db_path, sql, timeout=10)
-        if error is None and result is not None and len(result) > 0:
+        if error is None and result is not None:
             return sql
 
     # All beta attempts exhausted — drop this candidate (Algorithm 4)

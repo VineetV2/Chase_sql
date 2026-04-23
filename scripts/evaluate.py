@@ -34,12 +34,43 @@ from pipeline import load_config
 logger = get_logger(__name__)
 
 
+def _sort_rows(rows: list) -> list:
+    """Sort result rows in a NULL-safe way.
+
+    Python 3 raises TypeError when comparing tuples that contain None
+    (SQLite NULL) with non-None values.  Converting each value to its
+    string representation avoids the error and still produces a stable,
+    order-independent comparison.
+    """
+    return sorted(str(v) for v in rows)
+
+
 def execution_accuracy(predicted_sql: str, gold_sql: str, db_path: str) -> int:
     pred_result, _ = execute_sql(db_path, predicted_sql, timeout=30)
     gold_result, _ = execute_sql(db_path, gold_sql, timeout=30)
     if pred_result is None or gold_result is None:
         return 0
-    return int(sorted(pred_result) == sorted(gold_result))
+    return int(_sort_rows(pred_result) == _sort_rows(gold_result))
+
+
+def oracle_accuracy(candidates: list, gold_sql: str, db_path: str) -> tuple:
+    """Check whether any candidate matches the gold result.
+
+    Returns (any_correct: bool, correct_flags: list[bool]).
+    Handles None execution results correctly — a candidate that errors out
+    is only correct if the gold SQL also errors out (rare but possible).
+    """
+    gold_result, _ = execute_sql(db_path, gold_sql, timeout=30)
+    correct_flags = []
+    for sql in candidates:
+        pred_result, _ = execute_sql(db_path, sql, timeout=30)
+        if pred_result is None and gold_result is None:
+            correct_flags.append(True)
+        elif pred_result is None or gold_result is None:
+            correct_flags.append(False)
+        else:
+            correct_flags.append(_sort_rows(pred_result) == _sort_rows(gold_result))
+    return any(correct_flags), correct_flags
 
 
 def _load_checkpoint(path: str) -> dict:
@@ -109,13 +140,17 @@ def run_generate_phase(questions, config, db_root, tables_json_path,
             retrieved_str = json.dumps(retrieved, indent=2) if retrieved else "{}"
 
             generator = CandidateGenerator(config, llm)
-            candidates = generator.generate_all(question, evidence, full_schema, retrieved_str)
+            # return_raw=True gives (deduplicated, pre_dedup_all)
+            deduped_candidates, raw_candidates = generator.generate_all(
+                question, evidence, full_schema, retrieved_str, return_raw=True
+            )
 
             fixed = fix_all_candidates(
-                candidates, question, evidence, full_schema, db_path, llm, beta
+                deduped_candidates, question, evidence, full_schema, db_path, llm, beta
             )
         except Exception as e:
             logger.error(f"Error generating candidates for question {idx}: {e}")
+            raw_candidates = []
             fixed = []
             full_schema = ""
 
@@ -128,7 +163,8 @@ def run_generate_phase(questions, config, db_root, tables_json_path,
             "gold_sql": gold_sql,
             "difficulty": difficulty,
             "db_path": db_path,
-            "candidates": fixed,
+            "raw_candidates": raw_candidates,   # true pre-dedup pre-fixer (professor's "21")
+            "candidates": fixed,                 # post-dedup post-fixer survivors
             "schema": full_schema,
         }
 
@@ -186,13 +222,21 @@ def run_select_phase(config, candidates_path, output_path, selector_mode, resume
     selector = SelectorLLM(selector_mode, config)
 
     correct = sum(1 for r in completed.values() if r["correct"])
+    oracle_raw21 = sum(1 for r in completed.values() if r.get("oracle_raw21"))
+    oracle_fixed = sum(1 for r in completed.values() if r.get("oracle_fixed"))
     total = len(completed)
     difficulty_stats = {"simple": [0, 0], "moderate": [0, 0], "challenging": [0, 0]}
+    oracle_raw_stats = {"simple": [0, 0], "moderate": [0, 0], "challenging": [0, 0]}
+    oracle_fixed_stats = {"simple": [0, 0], "moderate": [0, 0], "challenging": [0, 0]}
     for r in completed.values():
         d = r.get("difficulty", "unknown")
         if d in difficulty_stats:
             difficulty_stats[d][0] += r["correct"]
             difficulty_stats[d][1] += 1
+            oracle_raw_stats[d][0] += r.get("oracle_raw21", 0)
+            oracle_raw_stats[d][1] += 1
+            oracle_fixed_stats[d][0] += r.get("oracle_fixed", 0)
+            oracle_fixed_stats[d][1] += 1
 
     stats_lock = Lock()
     results = [completed.get(i) for i in range(n)]
@@ -201,6 +245,7 @@ def run_select_phase(config, candidates_path, output_path, selector_mode, resume
         if idx in completed:
             return idx, completed[idx]
 
+        raw_candidates = record.get("raw_candidates", [])
         candidates = record.get("candidates", [])
         question = record["question"]
         evidence = record["evidence"]
@@ -208,6 +253,11 @@ def run_select_phase(config, candidates_path, output_path, selector_mode, resume
         gold_sql = record["gold_sql"]
         difficulty = record["difficulty"]
         schema = record.get("schema", "")
+
+        # Oracle over raw 21 (professor's strict best-of-all requirement)
+        raw_oracle, raw_flags = oracle_accuracy(raw_candidates, gold_sql, db_path)
+        # Oracle over post-fixer survivors
+        fixed_oracle, fixed_flags = oracle_accuracy(candidates, gold_sql, db_path)
 
         try:
             if not candidates:
@@ -231,6 +281,12 @@ def run_select_phase(config, candidates_path, output_path, selector_mode, resume
             "gold_sql": gold_sql,
             "predicted_sql": predicted_sql,
             "correct": ex,
+            "oracle_raw21": int(raw_oracle),           # best-of-all-21 (pre-fixer)
+            "oracle_fixed": int(fixed_oracle),          # best-of-survivors (post-fixer)
+            "raw_candidate_correct_flags": raw_flags,
+            "fixed_candidate_correct_flags": fixed_flags,
+            "num_raw_candidates": len(raw_candidates),
+            "num_fixed_candidates": len(candidates),
             "difficulty": difficulty,
         }
 
@@ -250,29 +306,51 @@ def run_select_phase(config, candidates_path, output_path, selector_mode, resume
             idx, result = future.result()
             results[idx] = result
             ex = result["correct"]
+            r21 = result["oracle_raw21"]
+            rfx = result["oracle_fixed"]
             difficulty = result["difficulty"]
 
             with stats_lock:
                 correct += ex
+                oracle_raw21 += r21
+                oracle_fixed += rfx
                 total += 1
                 if difficulty in difficulty_stats:
                     difficulty_stats[difficulty][0] += ex
                     difficulty_stats[difficulty][1] += 1
+                    oracle_raw_stats[difficulty][0] += r21
+                    oracle_raw_stats[difficulty][1] += 1
+                    oracle_fixed_stats[difficulty][0] += rfx
+                    oracle_fixed_stats[difficulty][1] += 1
                 running_ex = correct / total * 100
+                running_raw = oracle_raw21 / total * 100
                 done = total
 
             logger.info(
                 f"[{done}/{n}] {result['db_id']}: "
-                f"{'CORRECT' if ex else 'WRONG'} | Running EX: {running_ex:.2f}%"
+                f"{'CORRECT' if ex else 'WRONG'} | "
+                f"EX: {running_ex:.2f}% | Oracle-21: {running_raw:.2f}%"
             )
 
     overall_acc = correct / total * 100 if total > 0 else 0
+    overall_raw21 = oracle_raw21 / total * 100 if total > 0 else 0
+    overall_fixed = oracle_fixed / total * 100 if total > 0 else 0
     logger.info(f"\n{'='*60}")
-    logger.info(f"Overall EX Accuracy: {overall_acc:.2f}% ({correct}/{total})")
+    logger.info(f"Overall EX Accuracy:          {overall_acc:.2f}% ({correct}/{total})")
+    logger.info(f"Oracle best-of-21 (pre-fixer): {overall_raw21:.2f}% ({oracle_raw21}/{total})")
+    logger.info(f"Oracle best-of-fixed (post-fixer): {overall_fixed:.2f}% ({oracle_fixed}/{total})")
     logger.info(f"Selector mode: {selector_mode}")
-    for diff, (c, t) in difficulty_stats.items():
+    logger.info(f"Fixer drop gap (raw21 - fixed oracle): {overall_raw21 - overall_fixed:.2f}%")
+    logger.info(f"Selection gap  (fixed oracle - EX):    {overall_fixed - overall_acc:.2f}%")
+    for diff in ("simple", "moderate", "challenging"):
+        c, t = difficulty_stats[diff]
+        rc = oracle_raw_stats[diff][0]
+        fc = oracle_fixed_stats[diff][0]
         if t > 0:
-            logger.info(f"  {diff}: {c/t*100:.2f}% ({c}/{t})")
+            logger.info(
+                f"  {diff}: EX {c/t*100:.2f}% | Oracle-21 {rc/t*100:.2f}%"
+                f" | Oracle-fixed {fc/t*100:.2f}% ({c}/{t})"
+            )
 
     with open(output_path, "w") as f:
         json.dump(results, f, indent=2)

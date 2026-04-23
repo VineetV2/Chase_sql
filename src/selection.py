@@ -108,7 +108,13 @@ Result B (first 5 rows): {result_b}"""
 def tournament_select(candidates: list, question: str, evidence: str,
                       linked_schema: str, db_path: str,
                       selector: SelectorLLM) -> tuple:
-    """Run pairwise tournament to select best candidate.
+    """Run pairwise tournament with clustering to select best candidate.
+
+    Clusters candidates by execution result set before running the LLM
+    tournament. Only one representative per cluster enters the tournament,
+    which eliminates index-order bias on identical-result groups. Execution
+    errors are tracked separately with None (not conflated with empty results)
+    and can only win if every candidate failed.
 
     Returns (best_sql, winner_index).
     """
@@ -118,33 +124,56 @@ def tournament_select(candidates: list, question: str, evidence: str,
     if n == 1:
         return candidates[0], 0
 
-    scores = {i: 0 for i in range(n)}
-
-    # Execute all candidates and cache results
-    results = {}
+    # Execute all candidates. None = execution error (distinct from empty []).
+    exec_results: dict = {}
     for i in range(n):
-        res, err = execute_sql(db_path, candidates[i], timeout=10)
-        if res is not None:
-            results[i] = frozenset(map(tuple, res))
+        res, _err = execute_sql(db_path, candidates[i], timeout=10)
+        exec_results[i] = frozenset(map(tuple, res)) if res is not None else None
+
+    # Cluster by result set. Errors go to a separate list.
+    cluster_map: dict = {}
+    error_indices: list = []
+    for i in range(n):
+        key = exec_results[i]
+        if key is None:
+            error_indices.append(i)
         else:
-            results[i] = frozenset()
+            if key not in cluster_map:
+                cluster_map[key] = []
+            cluster_map[key].append(i)
 
+    # If every candidate errored, return the first one.
+    if not cluster_map:
+        log_stage(logger, "selection", {
+            "num_candidates": n, "num_clusters": 0,
+            "all_errors": True, "winner_idx": 0,
+        })
+        return candidates[0], 0
+
+    # One representative per cluster (first index within each cluster).
+    cluster_reps = [(key, indices[0]) for key, indices in cluster_map.items()]
+    num_clusters = len(cluster_reps)
+
+    if num_clusters == 1:
+        winner_idx = cluster_reps[0][1]
+        log_stage(logger, "selection", {
+            "num_candidates": n, "num_clusters": 1,
+            "num_error_candidates": len(error_indices),
+            "winner_idx": winner_idx,
+        })
+        return candidates[winner_idx], winner_idx
+
+    # Pairwise tournament among cluster representatives only.
+    rep_scores: dict = {rep_idx: 0 for _, rep_idx in cluster_reps}
     num_compared = 0
-    num_skipped = 0
 
-    # Pairwise comparison
-    for i in range(n):
-        for j in range(i + 1, n):
-            # Skip pairs with identical result sets
-            if results[i] == results[j]:
-                scores[i] += 1  # Algorithm 3 line 4: w = i (first index wins)
-                num_skipped += 1
-                continue
+    for ci in range(num_clusters):
+        for cj in range(ci + 1, num_clusters):
+            i = cluster_reps[ci][1]
+            j = cluster_reps[cj][1]
 
-            num_compared += 1
-
-            result_i_str = str(list(results[i])[:5])[:500]
-            result_j_str = str(list(results[j])[:5])[:500]
+            result_i_str = str(list(exec_results[i])[:5])[:500]
+            result_j_str = str(list(exec_results[j])[:5])[:500]
 
             # Paper Algorithm 3 line 6: Sp = union of schemas for Qi and Qj
             pair_tables = (_extract_tables_from_sql(candidates[i])
@@ -170,25 +199,32 @@ def tournament_select(candidates: list, question: str, evidence: str,
             )
             vote_ba = selector.compare(prompt_ba)
 
-            # Tally votes
             if vote_ab == "A":
-                scores[i] += 1
+                rep_scores[i] += 1
             elif vote_ab == "B":
-                scores[j] += 1
+                rep_scores[j] += 1
 
             if vote_ba == "A":
-                scores[j] += 1
+                rep_scores[j] += 1
             elif vote_ba == "B":
-                scores[i] += 1
+                rep_scores[i] += 1
 
-    # Find winner — tie-break: first candidate (arbitrary, per paper Section 2.5)
-    max_score = max(scores.values())
-    winner_idx = next(i for i, s in scores.items() if s == max_score)
+            num_compared += 1
+
+    max_score = max(rep_scores.values())
+    # Tie-break: cluster whose representative appeared first in cluster_map
+    # (insertion order). This is still arbitrary but not biased toward the
+    # globally lowest candidate index across all 21 candidates.
+    winner_idx = next(
+        rep_idx for _, rep_idx in cluster_reps
+        if rep_scores[rep_idx] == max_score
+    )
 
     log_stage(logger, "selection", {
         "num_candidates": n,
+        "num_clusters": num_clusters,
+        "num_error_candidates": len(error_indices),
         "num_pairs_compared": num_compared,
-        "num_pairs_skipped_identical": num_skipped,
         "selector_mode": selector.mode,
         "winner_idx": winner_idx,
         "winner_score": max_score,

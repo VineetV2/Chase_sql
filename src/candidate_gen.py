@@ -186,8 +186,13 @@ class CandidateGenerator:
         self.temperature = config.get("temperature", 0.8)
 
     def generate_all(self, question: str, evidence: str,
-                     linked_schema: str, retrieved_values: str) -> list:
-        """Generate candidates using all 3 strategies, deduplicate, return list."""
+                     linked_schema: str, retrieved_values: str,
+                     return_raw: bool = False):
+        """Generate candidates using all 3 strategies, deduplicate, return list.
+
+        If return_raw=True, returns (deduplicated, pre_dedup_all) so callers
+        can compute oracle over the full unfiltered candidate set.
+        """
         dc = self.generate_dc(question, evidence, linked_schema, retrieved_values)
         qp = self.generate_qp(question, evidence, linked_schema, retrieved_values)
         os_ = self.generate_os(question, evidence, linked_schema, retrieved_values)
@@ -202,6 +207,9 @@ class CandidateGenerator:
             "num_candidates_raw": len(all_candidates),
             "num_candidates_after_dedup": len(unique),
         })
+
+        if return_raw:
+            return unique, all_candidates
         return unique
 
     def generate_dc(self, question, evidence, linked_schema, retrieved_values):
