@@ -15,8 +15,46 @@ load_dotenv()
 logger = get_logger(__name__)
 
 
+def _normalize_text_content(content) -> str:
+    """Normalize SDK response content to a plain string.
+
+    Some OpenAI-compatible backends return message.content as a list of
+    content-part dicts instead of a raw string. Convert those shapes into
+    text before downstream regex processing.
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if text is not None:
+                    parts.append(str(text))
+            else:
+                text = getattr(item, "text", None)
+                if text is not None:
+                    parts.append(str(text))
+                else:
+                    parts.append(str(item))
+        return "\n".join(part for part in parts if part)
+    if isinstance(content, dict):
+        text = content.get("text")
+        return str(text) if text is not None else json.dumps(content)
+
+    text = getattr(content, "text", None)
+    if text is not None:
+        return str(text)
+    return str(content)
+
+
 def strip_markdown(text: str) -> str:
     """Remove markdown code fences from LLM output."""
+    text = _normalize_text_content(text)
     # Remove ```sql ... ``` or ``` ... ```
     text = re.sub(r"```(?:sql)?\s*\n?", "", text)
     text = re.sub(r"\n?```", "", text)
@@ -97,9 +135,10 @@ class LLM:
                     raise ValueError(f"Unsupported model: {self.model}")
             except Exception as e:
                 err_str = str(e).lower()
-                is_retryable = any(
-                    kw in err_str
-                    for kw in ["rate", "429", "500", "502", "503", "504", "overloaded"]
+                is_retryable = (
+                    "rate" in err_str
+                    or "overloaded" in err_str
+                    or re.search(r"\b(?:429|500|502|503|504)\b", err_str) is not None
                 )
                 if is_retryable and attempt < max_retries:
                     wait = backoff[attempt]
@@ -154,7 +193,7 @@ class LLM:
             messages=[{"role": "user", "content": prompt}],
             temperature=temperature,
         )
-        return strip_markdown(response.choices[0].message.content)
+        return strip_markdown(_normalize_text_content(response.choices[0].message.content))
 
     def _call_openrouter(self, prompt: str, temperature: float) -> str:
         from openai import OpenAI
@@ -168,7 +207,7 @@ class LLM:
             messages=[{"role": "user", "content": prompt}],
             temperature=temperature,
         )
-        return strip_markdown(response.choices[0].message.content)
+        return strip_markdown(_normalize_text_content(response.choices[0].message.content))
 
     def _call_local_vllm(self, prompt: str, temperature: float) -> str:
         """Call a locally served model via vLLM's OpenAI-compatible API."""
@@ -183,7 +222,7 @@ class LLM:
             temperature=temperature,
             max_tokens=4096,
         )
-        return strip_markdown(response.choices[0].message.content)
+        return strip_markdown(_normalize_text_content(response.choices[0].message.content))
 
     def _call_local_transformers(self, prompt: str, temperature: float) -> str:
         """Load model directly via HuggingFace transformers + accelerate (no vLLM)."""

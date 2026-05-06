@@ -137,9 +137,11 @@ class ValueRetriever:
     def _rerank(self, keyword: str, candidates: list, top_k: int) -> list:
         if not candidates:
             return []
+        keyword = str(keyword)
+        normalized = [str(val) for val in candidates]
         kw_emb = self.embed_model.encode(keyword, normalize_embeddings=True)
         scored = []
-        for val in candidates:
+        for val in normalized:
             val_emb = self.embed_model.encode(val, normalize_embeddings=True)
             emb_sim = float(np.dot(kw_emb, val_emb))
             max_len = max(len(keyword), len(val), 1)

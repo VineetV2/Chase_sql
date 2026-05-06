@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -57,6 +58,7 @@ class TestValueRetriever:
     def test_retrieve_returns_dict(self, retriever_config, mock_llm):
         mock_llm.generate.return_value = '["Engineering"]'
         retriever = ValueRetriever(retriever_config, mock_llm)
+        retriever._embed_model = _DummyEmbed()
 
         result = retriever.retrieve(
             "How many employees in Engineering?",
@@ -89,6 +91,7 @@ class TestValueRetriever:
 
     def test_rerank_returns_top_k(self, retriever_config, mock_llm):
         retriever = ValueRetriever(retriever_config, mock_llm)
+        retriever._embed_model = _DummyEmbed()
         candidates = ["Engineering", "Sales", "HR", "Marketing", "Finance"]
         result = retriever._rerank("Engineering", candidates, top_k=2)
         assert len(result) <= 2
@@ -98,3 +101,15 @@ class TestValueRetriever:
         retriever = ValueRetriever(retriever_config, mock_llm)
         result = retriever._rerank("test", [], top_k=3)
         assert result == []
+
+    def test_rerank_normalizes_non_string_candidates(self, retriever_config, mock_llm):
+        retriever = ValueRetriever(retriever_config, mock_llm)
+        retriever._embed_model = _DummyEmbed()
+        result = retriever._rerank("123", [123, 4567], top_k=2)
+        assert set(result) == {"123", "4567"}
+
+
+class _DummyEmbed:
+    def encode(self, text, normalize_embeddings=True):
+        text = str(text)
+        return np.array([float(len(text))], dtype=float)
