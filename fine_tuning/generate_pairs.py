@@ -24,17 +24,9 @@ from src.db_utils import execute_sql, serialize_schema
 from src.value_retrieval import ValueRetriever
 from src.candidate_gen import CandidateGenerator
 from src.query_fixer import fix_all_candidates
+from src.pair_utils import execution_cluster_key, serialize_execution, split_pairs_by_question
 
 logger = get_logger(__name__)
-
-
-def _safe_result_key(result):
-    """Convert SQL result to a hashable key, handling mixed types."""
-    try:
-        return frozenset(sorted(map(tuple, result)))
-    except TypeError:
-        # Mixed types (str/float/None) — sort by string representation
-        return frozenset(sorted(map(tuple, result), key=str))
 
 
 def cluster_by_result(candidates: list, db_path: str) -> dict:
@@ -42,10 +34,7 @@ def cluster_by_result(candidates: list, db_path: str) -> dict:
     clusters = {}
     for sql in candidates:
         result, err = execute_sql(db_path, sql, timeout=10)
-        if result is not None:
-            key = _safe_result_key(result)
-        else:
-            key = frozenset()
+        key = execution_cluster_key(result, err)
         clusters.setdefault(key, []).append(sql)
     return clusters
 
@@ -94,7 +83,7 @@ def generate_pairs_for_question(question_data: dict, config: dict,
     gold_result, gold_err = execute_sql(db_path, gold_sql, timeout=10)
     if gold_result is None:
         return []
-    gold_key = _safe_result_key(gold_result)
+    gold_key = execution_cluster_key(gold_result, gold_err)
 
     correct_sqls = clusters.get(gold_key, [])
     incorrect_sqls = []
@@ -112,36 +101,50 @@ def generate_pairs_for_question(question_data: dict, config: dict,
     # Generate pairs with both orderings
     pairs = []
     for correct_sql in correct_sqls:
-        correct_result, _ = execute_sql(db_path, correct_sql, timeout=10)
-        correct_result_str = str(correct_result[:5]) if correct_result else "[]"
+        correct_result, correct_err = execute_sql(db_path, correct_sql, timeout=10)
+        correct_exec = serialize_execution(correct_result, correct_err)
 
         sampled = random.sample(incorrect_sqls, min(3, len(incorrect_sqls)))
 
         for incorrect_sql in sampled:
-            incorrect_result, _ = execute_sql(db_path, incorrect_sql, timeout=10)
-            incorrect_result_str = str(incorrect_result[:5]) if incorrect_result else "[]"
+            incorrect_result, incorrect_err = execute_sql(db_path, incorrect_sql, timeout=10)
+            incorrect_exec = serialize_execution(incorrect_result, incorrect_err)
 
             # Correct as A
             pairs.append({
+                "db_id": db_id,
                 "question": question,
                 "schema": full_schema,
                 "evidence": evidence,
                 "sql_a": correct_sql,
-                "result_a": correct_result_str,
+                "result_a": correct_exec["preview"],
+                "result_a_status": correct_exec["status"],
+                "result_a_error": correct_exec["error"],
+                "result_a_is_empty": correct_exec["is_empty"],
                 "sql_b": incorrect_sql,
-                "result_b": incorrect_result_str,
+                "result_b": incorrect_exec["preview"],
+                "result_b_status": incorrect_exec["status"],
+                "result_b_error": incorrect_exec["error"],
+                "result_b_is_empty": incorrect_exec["is_empty"],
                 "label": "A",
             })
 
             # Correct as B (flipped for balance)
             pairs.append({
+                "db_id": db_id,
                 "question": question,
                 "schema": full_schema,
                 "evidence": evidence,
                 "sql_a": incorrect_sql,
-                "result_a": incorrect_result_str,
+                "result_a": incorrect_exec["preview"],
+                "result_a_status": incorrect_exec["status"],
+                "result_a_error": incorrect_exec["error"],
+                "result_a_is_empty": incorrect_exec["is_empty"],
                 "sql_b": correct_sql,
-                "result_b": correct_result_str,
+                "result_b": correct_exec["preview"],
+                "result_b_status": correct_exec["status"],
+                "result_b_error": correct_exec["error"],
+                "result_b_is_empty": correct_exec["is_empty"],
                 "label": "B",
             })
 
@@ -152,6 +155,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/config.yaml")
     parser.add_argument("--output", default="data/finetune/raw_pairs.jsonl")
+    parser.add_argument(
+        "--generation_model",
+        default=None,
+        help="Override the generator model used to create selector pairs.",
+    )
     parser.add_argument("--limit", type=int, default=0,
                         help="Process only first N questions (0 = all)")
     parser.add_argument("--workers", type=int, default=1,
@@ -161,9 +169,15 @@ def main():
     with open(args.config) as f:
         config = yaml.safe_load(f)
 
-    # Use generation model from config (local vLLM on cluster, or API model)
-    model = config.get("generation_model", "gemini-1.5-pro")
+    # Default to the configured generator unless explicitly overridden.
+    model = args.generation_model or config.get("generation_model", "gemini-1.5-pro")
     llm = LLM(model=model, config=config)
+    if args.generation_model:
+        logger.warning(
+            "Overriding pair-generation model to %s. This deviates from the paper's "
+            "Gemini-1.5-Pro training-pair setup.",
+            args.generation_model,
+        )
 
     # Create one shared retriever instance (lazy-loads embedding model)
     retriever = ValueRetriever(config, llm)
@@ -255,15 +269,12 @@ def main():
     if pair_count < 2000:
         logger.warning(f"Low pair count ({pair_count}). Paper reports ~3,800.")
 
-    # Read all pairs, shuffle, and split 80/20
+    # Read all pairs and split 80/20 by question to avoid leakage.
     all_pairs = []
     with jsonlines.open(args.output) as reader:
         all_pairs = list(reader)
 
-    random.shuffle(all_pairs)
-    split_idx = int(len(all_pairs) * 0.8)
-    train_pairs = all_pairs[:split_idx]
-    val_pairs = all_pairs[split_idx:]
+    train_pairs, val_pairs = split_pairs_by_question(all_pairs)
 
     train_out = os.path.join(os.path.dirname(args.output), "train_pairs.jsonl")
     val_out = os.path.join(os.path.dirname(args.output), "val_pairs.jsonl")
