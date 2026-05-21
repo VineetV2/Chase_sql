@@ -24,6 +24,7 @@ from transformers import (
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from src.logger import get_logger
+from src.finetune_utils import build_training_args_kwargs
 
 logger = get_logger(__name__)
 
@@ -102,6 +103,9 @@ def main():
         quantization_config=bnb_config,
         device_map="auto",
     )
+    if config.get("gradient_checkpointing", False):
+        model.gradient_checkpointing_enable()
+        model.config.use_cache = False
 
     lora_config = LoraConfig(
         task_type=TaskType.CAUSAL_LM,
@@ -138,19 +142,7 @@ def main():
     )
 
     training_args = TrainingArguments(
-        output_dir=output_dir,
-        num_train_epochs=config["epochs"],
-        per_device_train_batch_size=config["per_device_train_batch_size"],
-        gradient_accumulation_steps=config["gradient_accumulation_steps"],
-        learning_rate=config["learning_rate"],
-        fp16=config["fp16"],
-        save_steps=config["save_steps"],
-        eval_steps=config["eval_steps"],
-        eval_strategy="steps",
-        save_strategy="steps",
-        logging_steps=10,
-        load_best_model_at_end=True,
-        report_to="none",
+        **build_training_args_kwargs(config, output_dir)
     )
 
     trainer = Trainer(

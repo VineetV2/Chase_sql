@@ -11,6 +11,8 @@ from src.selection import (
     tournament_select,
     _extract_tables_from_sql,
     _filter_schema_for_tables,
+    _preview_result_rows,
+    _trim_schema_for_prompt,
 )
 
 
@@ -68,6 +70,16 @@ class TestFilterSchemaForTables:
     def test_empty_tables_returns_full(self, linked_schema):
         filtered = _filter_schema_for_tables(linked_schema, set())
         assert filtered == linked_schema
+
+    def test_trim_schema_for_prompt_caps_long_schema(self):
+        long_schema = "Table: foo\n" + ("col\n" * 5000)
+        trimmed = _trim_schema_for_prompt(long_schema, max_chars=200)
+        assert len(trimmed) <= 200 + len("\n...[schema truncated]...\n")
+        assert "[schema truncated]" in trimmed
+
+    def test_preview_result_rows_is_capped(self):
+        preview = _preview_result_rows(frozenset((("x" * 300,),)), max_chars=50)
+        assert len(preview) <= 50
 
 
 class TestTournamentSelect:

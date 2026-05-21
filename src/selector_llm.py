@@ -12,6 +12,9 @@ from src.llm import LLM
 
 logger = get_logger(__name__)
 
+DEFAULT_QWEN_MAX_INPUT_TOKENS = 24000
+DEFAULT_QWEN_MAX_NEW_TOKENS = 8
+
 
 class SelectorLLM:
     """Binary selector: compares two SQL candidates and returns 'A' or 'B'.
@@ -97,11 +100,27 @@ class SelectorLLM:
         )
         # Use first parameter's device — safe with multi-GPU device_map="auto"
         first_device = next(self._qwen_model.parameters()).device
-        inputs = self._tokenizer(text, return_tensors="pt").to(first_device)
+        max_input_tokens = self.config.get(
+            "qwen_selector_max_input_tokens",
+            DEFAULT_QWEN_MAX_INPUT_TOKENS,
+        )
+        inputs = self._tokenizer(
+            text,
+            return_tensors="pt",
+            truncation=True,
+            max_length=max_input_tokens,
+        ).to(first_device)
 
         with torch.no_grad():
             outputs = self._qwen_model.generate(
-                **inputs, max_new_tokens=5, temperature=0.0, do_sample=False
+                **inputs,
+                max_new_tokens=self.config.get(
+                    "qwen_selector_max_new_tokens",
+                    DEFAULT_QWEN_MAX_NEW_TOKENS,
+                ),
+                do_sample=False,
+                pad_token_id=self._tokenizer.eos_token_id,
+                eos_token_id=self._tokenizer.eos_token_id,
             )
 
         response = self._tokenizer.decode(
@@ -112,11 +131,13 @@ class SelectorLLM:
     def _parse_ab(self, raw: str) -> str:
         """Extract 'A' or 'B' from response. Default to 'A' if unclear."""
         raw = raw.strip()
-        if raw and raw[0] in ("A", "B"):
-            return raw[0]
+        if raw:
+            first = raw[0].upper()
+            if first in ("A", "B"):
+                return first
         # Search for A or B anywhere
-        match = re.search(r'\b([AB])\b', raw)
+        match = re.search(r'\b([ABab])\b', raw)
         if match:
-            return match.group(1)
+            return match.group(1).upper()
         logger.warning(f"Could not parse A/B from selector output: {raw!r}, defaulting to A")
         return "A"

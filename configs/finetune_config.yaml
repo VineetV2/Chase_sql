@@ -21,16 +21,24 @@ qwen:
   dataset_train: data/finetune/train_pairs.jsonl
   dataset_val: data/finetune/val_pairs.jsonl
   output_dir: models/selector_lora_qwen
-  lora_r: 16
-  lora_alpha: 32
+  lora_r: 32
+  lora_alpha: 64
   lora_dropout: 0.05
-  target_modules: ["q_proj", "v_proj"]
-  epochs: 10
-  per_device_train_batch_size: 4
-  gradient_accumulation_steps: 4
-  learning_rate: 0.0002
-  max_seq_length: 2048
-  fp16: true
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
+  epochs: 4
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 8
+  learning_rate: 0.0001
+  max_seq_length: 3072
+  fp16: false
+  bf16: true
+  gradient_checkpointing: true
+  warmup_ratio: 0.03
+  lr_scheduler_type: cosine
+  weight_decay: 0.01
+  max_grad_norm: 0.3
+  optim: paged_adamw_8bit
+  group_by_length: true
   save_steps: 100
   eval_steps: 100
 

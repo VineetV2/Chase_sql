@@ -14,6 +14,9 @@ from src.selector_llm import SelectorLLM
 
 logger = get_logger(__name__)
 
+MAX_RESULT_PREVIEW_CHARS = 200
+MAX_SCHEMA_PROMPT_CHARS = 12000
+
 
 def _extract_tables_from_sql(sql: str) -> set:
     """Extract table names referenced in a SQL query."""
@@ -89,6 +92,21 @@ def _filter_schema_for_tables(linked_schema: str, tables: set) -> str:
     if kept_fks:
         result += "\nForeign Keys:\n" + "\n".join(kept_fks)
     return result
+
+
+def _trim_schema_for_prompt(linked_schema: str, max_chars: int = MAX_SCHEMA_PROMPT_CHARS) -> str:
+    """Cap schema text to keep selector prompts under the local model limit."""
+    if len(linked_schema) <= max_chars:
+        return linked_schema
+    marker = "\n...[schema truncated]...\n"
+    head = linked_schema[: max_chars - len(marker)]
+    return head + marker
+
+
+def _preview_result_rows(result_key, max_chars: int = MAX_RESULT_PREVIEW_CHARS) -> str:
+    """Serialize result preview compactly for the selector prompt."""
+    preview = str(list(result_key)[:5])[:max_chars]
+    return preview
 
 
 SELECTION_PROMPT = """Given a question and two SQL queries, which one is more likely correct?
@@ -172,14 +190,15 @@ def tournament_select(candidates: list, question: str, evidence: str,
             i = cluster_reps[ci][1]
             j = cluster_reps[cj][1]
 
-            result_i_str = str(list(exec_results[i])[:5])[:500]
-            result_j_str = str(list(exec_results[j])[:5])[:500]
+            result_i_str = _preview_result_rows(exec_results[i])
+            result_j_str = _preview_result_rows(exec_results[j])
 
             # Paper Algorithm 3 line 6: Sp = union of schemas for Qi and Qj
             pair_tables = (_extract_tables_from_sql(candidates[i])
                            | _extract_tables_from_sql(candidates[j]))
             pair_schema = (_filter_schema_for_tables(linked_schema, pair_tables)
                            if pair_tables else linked_schema)
+            pair_schema = _trim_schema_for_prompt(pair_schema)
 
             # Ordering 1: i=A, j=B
             prompt_ab = SELECTION_PROMPT.format(
